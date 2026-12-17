@@ -8,6 +8,7 @@ import numpy as np
 import argparse
 import scipy
 from astropy import units
+from hera_filters import dspec
 
 from . import io
 from . import utils
@@ -113,6 +114,53 @@ def predict_noise_variance_from_autos(bl, data, dt=None, df=None, nsamples=None,
     if nsamples is not None:
         return var / nsamples[bl]
     return var
+
+
+def smooth_autos(autos, flags, freqs, smoothing_delay=100e-9, band_split_freq=None, eigenval_cutoff=1e-12):
+    '''Smooth models of autocorrelations along frequency, for noise weights and noise predictions without structure from
+    channel to channel. The log of each spectrum is fit with DPSS modes on its unflagged channels, separately for each
+    integration and band, using hera_filters.dspec.fourier_filter (dpss_leastsq, then dpss_matrix if that is skipped).
+    The log is fit because the noise on an autocorrelation is proportional to it, so channels of the log have equal
+    noise; because the average of the log of an autocorrelation calibrated with noisy gains is not biased, while the
+    average of 1 / |g|^2 is; and so that the model is positive.
+
+    Arguments:
+        autos: dict or DataContainer mapping keys to (Ntimes, Nfreqs) autocorrelations. Only their magnitudes are used.
+        flags: dict mapping the same keys to (Ntimes, Nfreqs) boolean flags. Flagged, non-finite, and zero channels are
+            left out of the fits.
+        freqs: (Nfreqs,) channel frequencies in Hz
+        smoothing_delay: largest delay of the DPSS modes, in seconds
+        band_split_freq: frequency in Hz dividing two bands that are fit separately. Default None fits the whole band at once.
+        eigenval_cutoff: eigenvalue cutoff of the DPSS modes
+
+    Returns:
+        smoothed: dict mapping the same keys to (Ntimes, Nfreqs) real arrays. In each integration and band, the model
+            spans the first to the last usable channel, so it is never extrapolated, and is np.nan outside. It is np.nan
+            for the whole band where fourier_filter skips the fit, which it does if under 10% of those channels are usable.
+    '''
+    freqs = np.asarray(freqs)
+    in_bands = ([np.ones(len(freqs), dtype=bool)] if band_split_freq is None else [freqs < band_split_freq, freqs >= band_split_freq])
+    smoothed, cache = {}, {}
+    for key, auto in autos.items():
+        amp = np.abs(auto)
+        usable = ~np.asarray(flags[key], dtype=bool) & np.isfinite(amp) & (amp > 0)
+        smoothed[key] = np.full(amp.shape, np.nan)
+        for tind in range(len(amp)):
+            for in_band in in_bands:
+                chans = np.flatnonzero(usable[tind] & in_band)
+                if len(chans) == 0:
+                    continue
+                band = slice(chans[0], chans[-1] + 1)  # no unusable channels at the ends, where nothing would constrain the modes
+                # of fourier_filter's linear DPSS modes, dpss_leastsq stays the most accurate when a wide flagged gap leaves the fit
+                # poorly conditioned, so dpss_matrix is only tried if dpss_leastsq's solver fails. A fit that both skip is left as nan
+                for mode in ['dpss_leastsq', 'dpss_matrix']:
+                    model, _, info = dspec.fourier_filter(freqs[band], np.log(np.where(usable[tind, band], amp[tind, band], 1)).astype(complex),
+                                                          usable[tind, band].astype(float), [0], [smoothing_delay], mode=mode,
+                                                          eigenval_cutoff=[eigenval_cutoff], cache=cache)
+                    if info['status']['axis_1'][0] == 'success':
+                        smoothed[key][tind, band] = np.exp(model.real)
+                        break
+    return smoothed
 
 
 def correlator_noise_covariance(kind='sum', n_taps=4, window='hamming', fwidth=1.0, n_fft=16384,
