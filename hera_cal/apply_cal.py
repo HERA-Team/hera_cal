@@ -131,7 +131,7 @@ def correct_SNAP_decoherence_in_place(data, decoherence, ant_to_SNAP_dict,
     The decoherence is per-SNAP and therefore polarization-common: the same
     correction applies to all visibility polarizations of a baseline.
 
-    CAVEAT inherited from estimate_SNAP_decoherence: within each band the
+    CAVEAT inherited from hera_cal.decoherence: within each band the
     measured p is RELATIVE to that band's least-suppressed covered block, so
     this correction removes the spectral structure decoherence imprints but
     not any band-common suppression shared by every block.
@@ -149,8 +149,8 @@ def correct_SNAP_decoherence_in_place(data, decoherence, ant_to_SNAP_dict,
     Arguments:
         data: DataContainer of visibilities, modified in place
         decoherence: dict mapping SNAP ID to (Ntimes, Nblocks) ndarrays of
-            loss fraction p (np.nan where unmeasured), as returned by
-            skycal.estimate_SNAP_decoherence. Ntimes must match the data
+            loss fraction p (np.nan where unmeasured), as in
+            io.SNAPDecoherence. Ntimes must match the data
             (no BDA up/downsampling support).
         ant_to_SNAP_dict: dict mapping antenna numbers to SNAP IDs. EVERY
             antenna appearing in data must be present, and every SNAP with
@@ -161,7 +161,7 @@ def correct_SNAP_decoherence_in_place(data, decoherence, ant_to_SNAP_dict,
             (never modified). Default None treats all data as unflagged.
         nchans_per_block: channels per X-engine block; the block map is
             channel_index // nchans_per_block, matching
-            estimate_SNAP_decoherence. Nfreqs / nchans_per_block (rounded
+            hera_cal.decoherence. Nfreqs / nchans_per_block (rounded
             up) must match the decoherence arrays\' Nblocks.
 
     Raises:
@@ -291,8 +291,7 @@ def calibrate_and_red_avg(data, gains, reds, ant_flags=None, ex_ants=None, data_
             antenna everywhere is ant_flags' job. Unnecessary in most current HERA
             analyses, where flags are carried per-antenna (or array-wide) and belong
             in ant_flags.
-        snap_decoherence: optional io.SNAPDecoherence, e.g. from
-            SNAPDecoherence.from_estimate. Default None: no decoherence handling.
+        snap_decoherence: optional io.SNAPDecoherence. Default None: no decoherence handling.
         dt: integration time in seconds. Default None infers from data's times.
         df: channel width in Hz. Default None infers from data's freqs.
         noise_excess: factor by which the noise variance exceeds the radiometer equation, passed
