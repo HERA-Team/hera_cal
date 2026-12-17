@@ -84,6 +84,28 @@ class Test_Noise(object):
                 sigmasq4 = noise.predict_noise_variance_from_autos(k, data, noise_excess=1.1)
                 np.testing.assert_allclose(sigmasq4, 1.1 * sigmasq)
 
+    def test_smooth_autos(self):
+        rng = np.random.default_rng(0)
+        freqs = 100e6 + np.arange(512) * 122070.3125
+        truth = 50 * (freqs / 150e6)**-2.5 * (1 + .1 * np.sin(2 * np.pi * freqs * 50e-9))
+        autos = {key: truth * (1 + .01 * rng.standard_normal((3, 512))) for key in [(0, 0, 'ee'), (1, 1, 'ee')]}
+        flags = {key: np.zeros((3, 512), dtype=bool) for key in autos}
+        flags[0, 0, 'ee'][:, 200:215] = True  # a gap,
+        flags[0, 0, 'ee'][1, :20] = True  # an integration that starts late,
+        flags[1, 1, 'ee'][1, np.arange(512) % 16 > 0] = True  # one with too few unflagged channels to fit,
+        flags[1, 1, 'ee'][2] = True  # and one that is flagged entirely
+        autos[0, 0, 'ee'][0, 300] = 0  # unusable without being flagged
+        smoothed = noise.smooth_autos(autos, flags, freqs, smoothing_delay=100e-9)
+        for key in autos:
+            ok = ~flags[key] & (np.mean(~flags[key], axis=1, keepdims=True) > .1)
+            np.testing.assert_allclose(smoothed[key][ok], np.broadcast_to(truth, (3, 512))[ok], rtol=.02)  # worst at the edges
+            assert np.std(smoothed[key][ok] / np.broadcast_to(truth, (3, 512))[ok] - 1) < .004  # noise of .01 averaged down
+        assert np.all(np.isnan(smoothed[0, 0, 'ee'][1, :20])) and np.all(np.isfinite(smoothed[0, 0, 'ee'][:, 200:215]))
+        assert np.all(np.isnan(smoothed[1, 1, 'ee'][1:])) and np.isfinite(smoothed[0, 0, 'ee'][0, 300])
+        # two bands fit separately give the same answer for a spectrum that is smooth across the split
+        split = noise.smooth_autos(autos, flags, freqs, smoothing_delay=100e-9, band_split_freq=130e6)
+        np.testing.assert_allclose(split[1, 1, 'ee'][0], smoothed[1, 1, 'ee'][0], rtol=.01)
+
     def test_correlator_noise_covariance(self):
         # HERA's SNAP correlator, the defaults
         cov = {kind: noise.correlator_noise_covariance(kind, max_lag=2) for kind in ['sum', 'diff', 'even', 'odd']}
