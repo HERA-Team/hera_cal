@@ -480,7 +480,15 @@ def planar_antpos(antpos: dict, plane) -> dict:
     -------
     dict
         The positions on the plane, keyed like ``antpos``.
+
+    Raises
+    ------
+    ValueError
+        If ``plane`` is not two finite slopes.
     """
+    plane = np.asarray(plane, dtype=float)
+    if plane.shape != (2,) or not np.all(np.isfinite(plane)):
+        raise ValueError(f"plane must be two finite slopes (dU/dE, dU/dN), not {plane}.")
     a, b = plane
     return {ant: np.array([pos[0], pos[1], a * pos[0] + b * pos[1]], dtype=float) for ant, pos in antpos.items()}
 
@@ -492,7 +500,6 @@ def subtract_polarized_source_model(
     baseline: tuple = None,
     extra_flags: np.ndarray = None,
     freq_range: tuple = None,
-    antpos: dict = None,
 ):
     """
     Subtract a phased polarized-source model from one baseline of data, in place.
@@ -532,15 +539,13 @@ def subtract_polarized_source_model(
     freq_range : tuple of float, optional
         ``(f_min, f_max)`` in Hz: subtract only in channels with ``f_min <= freq <= f_max``.
         Default: all channels.
-    antpos : dict, optional
-        Antenna positions in ENU (m) to form ``b`` from, used as given.
-        Default: ``data.antpos``, moved onto the model's plane if it records one.
 
     Raises
     ------
     ValueError
         If ``baseline`` is needed but not given or is not stored in ``data``,
-        or if the model's times or frequencies do not match the data's.
+        if the model's times or frequencies do not match the data's, or if its
+        plane's slopes are not finite.
     KeyError
         If the model file lacks the ``SOURCE_RA`` / ``SOURCE_DEC`` keywords, has
         only one of the ``ARRAY_PLANE_KEYWORDS``, or holds a polarization the data
@@ -568,14 +573,13 @@ def subtract_polarized_source_model(
     if "SOURCE_RA" not in hd_model.extra_keywords or "SOURCE_DEC" not in hd_model.extra_keywords:
         raise KeyError(f"{model_file} lacks the SOURCE_RA and SOURCE_DEC extra keywords (the source's ICRS position in degrees).")
     ra, dec = hd_model.extra_keywords["SOURCE_RA"], hd_model.extra_keywords["SOURCE_DEC"]
-    if antpos is None:
-        antpos = data.antpos
-        plane_keywords = [key for key in ARRAY_PLANE_KEYWORDS if key in hd_model.extra_keywords]
-        if len(plane_keywords) == len(ARRAY_PLANE_KEYWORDS):
-            plane = [hd_model.extra_keywords[key] for key in ARRAY_PLANE_KEYWORDS]
-            antpos = planar_antpos({ant: antpos[ant] for ant in baseline}, plane)
-        elif plane_keywords:
-            raise KeyError(f"{model_file} has {plane_keywords} but not all of {list(ARRAY_PLANE_KEYWORDS)}.")
+    antpos = data.antpos
+    plane_keywords = [key for key in ARRAY_PLANE_KEYWORDS if key in hd_model.extra_keywords]
+    if len(plane_keywords) == len(ARRAY_PLANE_KEYWORDS):
+        plane = [hd_model.extra_keywords[key] for key in ARRAY_PLANE_KEYWORDS]
+        antpos = planar_antpos({ant: antpos[ant] for ant in baseline}, plane)
+    elif plane_keywords:
+        raise KeyError(f"{model_file} has {plane_keywords} but not all of {list(ARRAY_PLANE_KEYWORDS)}.")
     blvec = np.asarray(antpos[ant2], dtype=float) - np.asarray(antpos[ant1], dtype=float)
     lmn = radec_to_lmn(ra, dec, data.times, hd_model.telescope.location)
     phasor = np.exp(2j * np.pi * np.outer(blvec @ lmn, data.freqs) / SPEED_OF_LIGHT)
