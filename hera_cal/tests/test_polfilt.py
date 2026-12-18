@@ -297,6 +297,11 @@ class TestArrayPlane:
         with pytest.raises(ValueError, match="horizontal directions"):
             pf.fit_array_plane(antpos, self._pairs(range(5)))
 
+    @pytest.mark.parametrize("plane", [(np.nan, 0.0), (0.0, np.inf), (1e-3,)])
+    def test_planar_antpos_rejects_bad_plane(self, plane):
+        with pytest.raises(ValueError, match="two finite slopes"):
+            pf.planar_antpos(self._antpos(scatter=0.0), plane)
+
     def test_planar_antpos(self):
         antpos = self._antpos(scatter=0.05)
         plane = pf.fit_array_plane(antpos, self._pairs(range(40)))
@@ -404,8 +409,8 @@ class TestSubtractPolarizedSourceModel:
             pf.subtract_polarized_source_model(data, flags, unlabeled)
 
     def test_planar_model(self, setup, tmp_path):
-        """A model whose file records a plane is moved back with the baseline's vertical component on that plane;
-        antpos, when given, is used as it is."""
+        """A model whose file records a plane is moved back with the baseline's vertical component on that plane, and
+        one that records none with its true vertical component."""
         from hera_cal import io
         data, flags, antpair, model_file, source = setup
         hd = io.HERAData(model_file)
@@ -434,16 +439,24 @@ class TestSubtractPolarizedSourceModel:
         for k in data:
             np.testing.assert_allclose(data[k], 0, atol=1e-5)
 
-        # a model with no plane is moved back with the true heights, unless antpos is given
+        # a model with no plane is moved back with the true heights
         for k in data:
-            data[k][:] = planar_source
+            data[k][:] = source_on(data.antpos)
         pf.subtract_polarized_source_model(data, flags, model_file)
-        assert all(np.max(np.abs(data[k])) > 0.5 for k in data)
-        for k in data:
-            data[k][:] = planar_source
-        pf.subtract_polarized_source_model(data, flags, model_file, antpos=flat)
         for k in data:
             np.testing.assert_allclose(data[k], 0, atol=1e-5)
+
+        # a non-finite slope is an error, and leaves the data as they were
+        hd.extra_keywords[pf.ARRAY_PLANE_KEYWORDS[0]] = np.nan
+        nan_file = str(tmp_path / "nan_plane_model.uvh5")
+        hd.write_uvh5(nan_file, clobber=True)
+        for k in data:
+            data[k][:] = planar_source
+        before = {k: data[k].copy() for k in data}
+        with pytest.raises(ValueError, match="two finite slopes"):
+            pf.subtract_polarized_source_model(data, flags, nan_file)
+        for k in data:
+            np.testing.assert_array_equal(data[k], before[k])
 
         # half a plane is an error
         del hd.extra_keywords[pf.ARRAY_PLANE_KEYWORDS[1]]
