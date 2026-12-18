@@ -403,7 +403,6 @@ class TestSubtractPolarizedSourceModel:
         with pytest.raises(KeyError, match="SOURCE_RA and SOURCE_DEC"):
             pf.subtract_polarized_source_model(data, flags, unlabeled)
 
-
     def test_planar_model(self, setup, tmp_path):
         """A model whose file records a plane is moved back with the baseline's vertical component on that plane;
         antpos, when given, is used as it is."""
