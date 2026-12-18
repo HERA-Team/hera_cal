@@ -231,7 +231,8 @@ def correct_SNAP_decoherence_in_place(data, decoherence, ant_to_SNAP_dict,
 
 def calibrate_and_red_avg(data, gains, reds, ant_flags=None, ex_ants=None, data_flags=None,
                           snap_decoherence=None, dt=None, df=None, noise_excess=1.0, compute_chisq=True,
-                          effective_nsamples=True, chisq_per_bl_nchans=None):
+                          effective_nsamples=True, chisq_per_bl_nchans=None, auto_smoothing_delay=None,
+                          band_split_freq=None, eigenval_cutoff=1e-12):
     '''Calibrate visibilities and redundantly average them with inverse-variance noise
     weights, one group at a time (a full-size calibrated copy of the data is never
     materialized). data must include co-polarized autocorrelations: they set each
@@ -251,6 +252,11 @@ def calibrate_and_red_avg(data, gains, reds, ant_flags=None, ex_ants=None, data_
     Neither depends on noise_excess, which the weights w carry too. Flagging gaps will have
     nsamples = 0, but as long as antenna-to-antenna variation in the autos is spectrally
     smooth, effective nsamples will be too, and can therefore later be inpainted if needed.
+
+    If auto_smoothing_delay is given, the noise variances use smooth models of the calibrated autocorrelations
+    (noise.smooth_autos), so the weights and effective nsamples are smooth in frequency, and an antenna is flagged
+    wherever it has no model. The averaged autocorrelations are returned unsmoothed; the standard predictor is exact
+    with noise.smooth_autos of them (given the returned flags and the same arguments).
 
     If snap_decoherence is given, gains are first cleaned of the fitted suppression
     staircase (SNAPDecoherence.correct_gains; autocorrelations and intra-SNAP baselines
@@ -303,6 +309,9 @@ def calibrate_and_red_avg(data, gains, reds, ant_flags=None, ex_ants=None, data_
         chisq_per_bl_nchans: number of consecutive channels over which each baseline's chi^2 is
             summed in meta['chisq_per_bl']. Default None sums over all of frequency. Must
             divide the number of channels.
+        auto_smoothing_delay: largest delay, in seconds, of the smooth models of the calibrated autocorrelations that set the
+            noise weights and effective nsamples. Default None uses the calibrated autocorrelations as they are.
+        band_split_freq, eigenval_cutoff: passed to noise.smooth_autos, along with data.freqs, if auto_smoothing_delay is given
 
     Returns:
         red_avg_data: RedDataContainer of weighted group averages, keyed by each group's
@@ -362,6 +371,13 @@ def calibrate_and_red_avg(data, gains, reds, ant_flags=None, ex_ants=None, data_
         if auto_bl in data:
             with np.errstate(divide='ignore', invalid='ignore'):
                 cal_autos[auto_bl] = np.abs(data[auto_bl]) / np.abs(finite_gains[ant])**2
+    if auto_smoothing_delay is not None:
+        if getattr(data, 'freqs', None) is None:
+            raise ValueError('Smoothing the autocorrelations needs data.freqs.')
+        cal_autos = noise.smooth_autos(cal_autos, {utils.join_bl(ant, ant): gain_flags[ant] for ant in finite_gains}, data.freqs,
+                                       auto_smoothing_delay, band_split_freq, eigenval_cutoff)
+        for auto_bl, smooth_auto in cal_autos.items():  # without a smooth model there is no noise weight, so the antenna is flagged there
+            gain_flags[utils.split_bl(auto_bl)[0]] = gain_flags[utils.split_bl(auto_bl)[0]] | np.isnan(smooth_auto)
     cal_autos = datacontainer.DataContainer(cal_autos)
 
     def _bl_flags(bl):
@@ -430,7 +446,10 @@ def calibrate_and_red_avg(data, gains, reds, ant_flags=None, ex_ants=None, data_
         red_avg_flags[key] = wgt_sum == 0
         antpol_i, antpol_j = utils.split_pol(pol)
         if antpol_i == antpol_j:
-            avg_autos[antpol_i] = np.abs(avg)
+            # what the standard predictor is evaluated with: the average over the same antennas, or the smooth model of it
+            # (0 where it has none) that noise.smooth_autos gives for the average and flags returned here
+            avg_autos[antpol_i] = (np.abs(avg) if auto_smoothing_delay is None else np.nan_to_num(
+                noise.smooth_autos({key: avg}, {key: wgt_sum == 0}, data.freqs, auto_smoothing_delay, band_split_freq, eigenval_cutoff)[key]))
         if effective_nsamples:
             # uniform weighting of per-antenna auto noise: Var = sum(P_k) / (n^2 dt df) with P_k
             # each antenna's co-polarized auto product, so n_eff = n^2 Abar_i Abar_j / sum(P_k)
