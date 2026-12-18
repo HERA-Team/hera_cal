@@ -5,7 +5,7 @@ Used to refine catalog RA, Dec, and rotation measure (RM) of polarized sources i
 per-night data before building and subtracting a Faraday-rotating model of each
 source. Also gives the delay at which a Faraday-rotating source appears as a
 function of frequency, and the array plane that calibrated data behave as if the
-antennas lay on.
+antennas lay on, for sources near zenith.
 """
 from __future__ import annotations
 
@@ -421,11 +421,18 @@ def fit_array_plane(antpos: dict, antpairs) -> np.ndarray:
     """
     Fit the plane through the origin that the baselines lie closest to, b_U = a b_E + b b_N.
 
-    Calibrated visibilities behave as if the antennas lay on this plane: the
-    per-antenna gains absorb each antenna's height off it. Phasing them with
-    the true vertical components instead leaves a phase of
-    -2π ν r_U n_U / c on each baseline, where r_U is the baseline's height
-    off the plane and n_U the source's vertical direction cosine.
+    For sources near zenith, calibrated visibilities behave as if the antennas
+    lay on the plane of the sky model the calibration was tied to, which this
+    fit estimates. The per-antenna gains absorb each antenna's height off that
+    plane, exactly only at the direction cosine n_0 ≈ 1 that dominates the
+    calibration. On a baseline a height r_U off the plane, phasing with the
+    true vertical component leaves a phase of -2π ν r_U n_0 / c, and phasing
+    on the plane leaves 2π ν r_U (n_U - n_0) / c, where n_U is the source's
+    vertical direction cosine. The latter is second order in the zenith angle
+    and the smaller of the two for every source above the horizon. An error
+    in the fitted slopes shifts every source by about the same angle, 1′ per
+    2.9e-4, which a position fit absorbs if it phases on the same plane as the
+    subtraction.
 
     Parameters
     ----------
@@ -503,7 +510,8 @@ def subtract_polarized_source_model(
     then subtracted from the data. A model phased with planar baselines records
     its plane's slopes in the ``ARRAY_PLANE_E`` and ``ARRAY_PLANE_N`` extra
     keywords (``ARRAY_PLANE_KEYWORDS``), and is moved back with the data
-    baseline's vertical component on that plane (see ``planar_antpos``).
+    baseline's vertical component on that plane, the one its source position
+    was fit on (see ``planar_antpos`` and ``fit_array_plane``).
 
     Parameters
     ----------
