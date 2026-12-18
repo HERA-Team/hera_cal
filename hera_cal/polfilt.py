@@ -4,7 +4,8 @@ Fit the sky position and rotation measure of polarized point sources.
 Used to refine catalog RA, Dec, and rotation measure (RM) of polarized sources in
 per-night data before building and subtracting a Faraday-rotating model of each
 source. Also gives the delay at which a Faraday-rotating source appears as a
-function of frequency.
+function of frequency, and the array plane that calibrated data behave as if the
+antennas lay on.
 """
 from __future__ import annotations
 
@@ -18,6 +19,9 @@ from hera_cal import datacontainer, io
 from hera_cal.utils import radec_to_lmn, unpack_data_containers
 
 SPEED_OF_LIGHT = constants.c.value  # m/s
+# the extra keywords in which a source model phased with planar baselines records the plane: the east and north
+# slopes (dU/dE, dU/dN) of planar_antpos
+ARRAY_PLANE_KEYWORDS = ("ARRAY_PLANE_E", "ARRAY_PLANE_N")
 
 
 def _fit_polarized_source_position(
@@ -413,6 +417,67 @@ def estimate_freq_from_polarized_source_delay(
     return (delay * np.pi / (2.0 * rotation_measure * SPEED_OF_LIGHT ** 2)) ** (-1.0 / 3.0)
 
 
+def fit_array_plane(antpos: dict, antpairs) -> np.ndarray:
+    """
+    Fit the plane through the origin that the baselines lie closest to, b_U = a b_E + b b_N.
+
+    Calibrated visibilities behave as if the antennas lay on this plane: the
+    per-antenna gains absorb each antenna's height off it. Phasing them with
+    the true vertical components instead leaves a phase of
+    -2π ν r_U n_U / c on each baseline, where r_U is the baseline's height
+    off the plane and n_U the source's vertical direction cosine.
+
+    Parameters
+    ----------
+    antpos : dict
+        Antenna positions in ENU (m), keyed by antenna number.
+    antpairs : iterable of tuple
+        The baselines ``(ant1, ant2)`` to fit over, each entering as
+        ``antpos[ant2] - antpos[ant1]``. Use the baselines in the data, not
+        every pair in the antenna table: antennas without data, such as
+        outriggers far off the core's plane, would tilt the fit.
+
+    Returns
+    -------
+    plane : np.ndarray, shape (2,)
+        ``(a, b)``, the plane's east and north slopes dU/dE and dU/dN.
+
+    Raises
+    ------
+    ValueError
+        If the baselines do not span both horizontal directions.
+    """
+    blvecs = np.array([np.asarray(antpos[a2], dtype=float) - np.asarray(antpos[a1], dtype=float)
+                       for a1, a2 in antpairs]).reshape(-1, 3)
+    plane, _, rank, _ = np.linalg.lstsq(blvecs[:, :2], blvecs[:, 2], rcond=None)
+    if rank < 2:
+        raise ValueError("The baselines do not span both horizontal directions, so they do not determine a plane.")
+    return plane
+
+
+def planar_antpos(antpos: dict, plane) -> dict:
+    """
+    Move each antenna's vertical coordinate onto a plane through the origin, U = a E + b N.
+
+    Every baseline formed from the result keeps its horizontal components and
+    has the vertical component ``a b_E + b b_N``.
+
+    Parameters
+    ----------
+    antpos : dict
+        Antenna positions in ENU (m), keyed by antenna number.
+    plane : sequence of float
+        ``(a, b)``, the plane's east and north slopes, as from ``fit_array_plane``.
+
+    Returns
+    -------
+    dict
+        The positions on the plane, keyed like ``antpos``.
+    """
+    a, b = plane
+    return {ant: np.array([pos[0], pos[1], a * pos[0] + b * pos[1]], dtype=float) for ant, pos in antpos.items()}
+
+
 def subtract_polarized_source_model(
     data: datacontainer.DataContainer,
     flags: datacontainer.DataContainer,
@@ -420,6 +485,7 @@ def subtract_polarized_source_model(
     baseline: tuple = None,
     extra_flags: np.ndarray = None,
     freq_range: tuple = None,
+    antpos: dict = None,
 ):
     """
     Subtract a phased polarized-source model from one baseline of data, in place.
@@ -434,7 +500,10 @@ def subtract_polarized_source_model(
     ``b = antpos[ant2] - antpos[ant1]`` (the same baseline convention as
     ``unpack_data_containers``) and ``s(t)`` the source's direction cosines from
     ``radec_to_lmn``, which inverts the phasing used to build the model, and is
-    then subtracted from the data.
+    then subtracted from the data. A model phased with planar baselines records
+    its plane's slopes in the ``ARRAY_PLANE_E`` and ``ARRAY_PLANE_N`` extra
+    keywords (``ARRAY_PLANE_KEYWORDS``), and is moved back with the data
+    baseline's vertical component on that plane (see ``planar_antpos``).
 
     Parameters
     ----------
@@ -455,6 +524,9 @@ def subtract_polarized_source_model(
     freq_range : tuple of float, optional
         ``(f_min, f_max)`` in Hz: subtract only in channels with ``f_min <= freq <= f_max``.
         Default: all channels.
+    antpos : dict, optional
+        Antenna positions in ENU (m) to form ``b`` from, used as given.
+        Default: ``data.antpos``, moved onto the model's plane if it records one.
 
     Raises
     ------
@@ -462,8 +534,9 @@ def subtract_polarized_source_model(
         If ``baseline`` is needed but not given or is not stored in ``data``,
         or if the model's times or frequencies do not match the data's.
     KeyError
-        If the model file lacks the ``SOURCE_RA`` / ``SOURCE_DEC`` keywords, or
-        holds a polarization the data do not.
+        If the model file lacks the ``SOURCE_RA`` / ``SOURCE_DEC`` keywords, has
+        only one of the ``ARRAY_PLANE_KEYWORDS``, or holds a polarization the data
+        do not.
     """
     if baseline is None:
         antpairs = list(data.antpairs())
@@ -474,7 +547,6 @@ def subtract_polarized_source_model(
     if baseline not in data.antpairs():
         raise ValueError(f"{baseline} is not stored in data (in that orientation).")
     ant1, ant2 = baseline
-    blvec = data.antpos[ant2] - data.antpos[ant1]
 
     hd_model = io.HERAData(model_file)
     model, model_flags, _ = hd_model.read()
@@ -488,6 +560,15 @@ def subtract_polarized_source_model(
     if "SOURCE_RA" not in hd_model.extra_keywords or "SOURCE_DEC" not in hd_model.extra_keywords:
         raise KeyError(f"{model_file} lacks the SOURCE_RA and SOURCE_DEC extra keywords (the source's ICRS position in degrees).")
     ra, dec = hd_model.extra_keywords["SOURCE_RA"], hd_model.extra_keywords["SOURCE_DEC"]
+    if antpos is None:
+        antpos = data.antpos
+        plane_keywords = [key for key in ARRAY_PLANE_KEYWORDS if key in hd_model.extra_keywords]
+        if len(plane_keywords) == len(ARRAY_PLANE_KEYWORDS):
+            plane = [hd_model.extra_keywords[key] for key in ARRAY_PLANE_KEYWORDS]
+            antpos = planar_antpos({ant: antpos[ant] for ant in baseline}, plane)
+        elif plane_keywords:
+            raise KeyError(f"{model_file} has {plane_keywords} but not all of {list(ARRAY_PLANE_KEYWORDS)}.")
+    blvec = np.asarray(antpos[ant2], dtype=float) - np.asarray(antpos[ant1], dtype=float)
     lmn = radec_to_lmn(ra, dec, data.times, hd_model.telescope.location)
     phasor = np.exp(2j * np.pi * np.outer(blvec @ lmn, data.freqs) / SPEED_OF_LIGHT)
 

@@ -10,6 +10,8 @@ Covers:
     - _fit_rotation_measure
     - _fit_polarized_source_position
     - iteratively_fit_polarized_source_params
+    - fit_array_plane and planar_antpos
+    - subtract_polarized_source_model
 """
 
 import numpy as np
@@ -261,6 +263,55 @@ class TestIterativelyFitPolarizedSourceParams:
 # subtract_polarized_source_model
 # ---------------------------------------------------------------------------
 
+class TestArrayPlane:
+    """fit_array_plane recovers the plane the listed baselines lie on, and planar_antpos puts every baseline's
+    vertical component on it while keeping its horizontal components."""
+
+    PLANE = (2e-4, -5e-4)
+
+    def _antpos(self, scatter, seed=1, nants=40):
+        rng = np.random.default_rng(seed)
+        east, north = rng.uniform(-150, 150, nants), rng.uniform(-150, 150, nants)
+        up = self.PLANE[0] * east + self.PLANE[1] * north + 3.0 + rng.normal(0, scatter, nants)
+        return {ant: np.array([e, n, h]) for ant, (e, n, h) in enumerate(zip(east, north, up))}
+
+    @staticmethod
+    def _pairs(ants):
+        return [(i, j) for i in ants for j in ants if i < j]
+
+    def test_recovers_plane(self):
+        antpos = self._antpos(scatter=0.0)
+        np.testing.assert_allclose(pf.fit_array_plane(antpos, self._pairs(range(40))), self.PLANE, rtol=0, atol=1e-12)
+
+    def test_only_listed_baselines(self):
+        # an antenna a meter off the plane, 500 m out, tilts the fit only if its baselines are listed
+        antpos = self._antpos(scatter=0.0)
+        antpos[99] = np.array([500.0, 0.0, self.PLANE[0] * 500.0 + 3.0 + 1.0])
+        core = self._pairs(range(40))
+        np.testing.assert_allclose(pf.fit_array_plane(antpos, core), self.PLANE, rtol=0, atol=1e-12)
+        with_outrigger = pf.fit_array_plane(antpos, core + [(i, 99) for i in range(40)])
+        assert abs(with_outrigger[0] - self.PLANE[0]) > 1e-4
+
+    def test_degenerate_baselines(self):
+        antpos = {i: np.array([14.6 * i, 0.0, 0.01 * i]) for i in range(5)}
+        with pytest.raises(ValueError, match="horizontal directions"):
+            pf.fit_array_plane(antpos, self._pairs(range(5)))
+
+    def test_planar_antpos(self):
+        antpos = self._antpos(scatter=0.05)
+        plane = pf.fit_array_plane(antpos, self._pairs(range(40)))
+        flat = pf.planar_antpos(antpos, plane)
+        assert set(flat) == set(antpos)
+        for i, j in self._pairs(range(40)):
+            b, b_flat = antpos[j] - antpos[i], flat[j] - flat[i]
+            np.testing.assert_allclose(b_flat[:2], b[:2])
+            np.testing.assert_allclose(b_flat[2], plane @ b[:2], rtol=0, atol=1e-12)
+        # the fit leaves the true heights scattered about the plane, by the 5 cm the positions were given
+        off_plane = np.array([antpos[j][2] - antpos[i][2] - plane @ (antpos[j] - antpos[i])[:2]
+                              for i, j in self._pairs(range(40))])
+        assert 0.04 < np.sqrt(np.mean(off_plane ** 2)) < 0.1
+
+
 class TestSubtractPolarizedSourceModel:
     """A point source's visibilities on a real baseline, built with the module's own uvw
     convention (``unpack_data_containers``, b = antpos[ant2] - antpos[ant1]), are removed
@@ -351,6 +402,56 @@ class TestSubtractPolarizedSourceModel:
         hd.write_uvh5(unlabeled, clobber=True)
         with pytest.raises(KeyError, match="SOURCE_RA and SOURCE_DEC"):
             pf.subtract_polarized_source_model(data, flags, unlabeled)
+
+
+    def test_planar_model(self, setup, tmp_path):
+        """A model whose file records a plane is moved back with the baseline's vertical component on that plane;
+        antpos, when given, is used as it is."""
+        from hera_cal import io
+        data, flags, antpair, model_file, source = setup
+        hd = io.HERAData(model_file)
+        hd.read()
+        ra, dec = hd.extra_keywords["SOURCE_RA"], hd.extra_keywords["SOURCE_DEC"]
+
+        def source_on(antpos):
+            blvec = np.asarray(antpos[antpair[1]], dtype=float) - np.asarray(antpos[antpair[0]], dtype=float)
+            return _point_source_vis(np.outer(blvec, data.freqs) / C, ra, dec, 0.0, data.times, data.freqs)
+
+        np.testing.assert_allclose(source_on(data.antpos), source, atol=1e-6)  # the setup's convention
+        # lift the second antenna half a meter, so the true baseline is well off a tilted plane
+        data.antpos = {ant: np.array(pos, dtype=float) for ant, pos in data.antpos.items()}
+        data.antpos[antpair[1]][2] += 0.5
+        plane = (3e-3, -2e-3)
+        flat = pf.planar_antpos(data.antpos, plane)
+        planar_source = source_on(flat)
+        assert np.max(np.abs(planar_source - source_on(data.antpos))) > 0.5  # the plane matters on this baseline
+
+        hd.extra_keywords.update(dict(zip(pf.ARRAY_PLANE_KEYWORDS, plane)))
+        planar_file = str(tmp_path / "planar_model.uvh5")
+        hd.write_uvh5(planar_file, clobber=True)
+        for k in data:
+            data[k][:] = planar_source
+        pf.subtract_polarized_source_model(data, flags, planar_file)
+        for k in data:
+            np.testing.assert_allclose(data[k], 0, atol=1e-5)
+
+        # a model with no plane is moved back with the true heights, unless antpos is given
+        for k in data:
+            data[k][:] = planar_source
+        pf.subtract_polarized_source_model(data, flags, model_file)
+        assert all(np.max(np.abs(data[k])) > 0.5 for k in data)
+        for k in data:
+            data[k][:] = planar_source
+        pf.subtract_polarized_source_model(data, flags, model_file, antpos=flat)
+        for k in data:
+            np.testing.assert_allclose(data[k], 0, atol=1e-5)
+
+        # half a plane is an error
+        del hd.extra_keywords[pf.ARRAY_PLANE_KEYWORDS[1]]
+        half_file = str(tmp_path / "half_plane_model.uvh5")
+        hd.write_uvh5(half_file, clobber=True)
+        with pytest.raises(KeyError, match="ARRAY_PLANE"):
+            pf.subtract_polarized_source_model(data, flags, half_file)
 
 
 def antpair_pol(data, antpair):
