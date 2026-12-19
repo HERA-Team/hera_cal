@@ -23,8 +23,9 @@ model in two passes:
        boundary. Average the steps over each SNAP, keeping their errors.
     2. find_SNAPs_with_steps, group_SNAPs, and merge_clusters: find the SNAPs whose steps stand out, sort them into groups that share
        the same steps over time, and cluster the integrations of each group into patterns. If only one SNAP has a pattern, it has to be
-       seen with any one of that SNAP's antennas left out, since decoherence affects all of them. With only one working antenna there's
-       no way to tell, so the SNAP is flagged while it has that pattern. It is corrected as usual if it follows one that other SNAPs have.
+       seen with any one of that SNAP's antennas left out, since decoherence affects all of them. If it isn't, or if the SNAP has only one
+       working antenna and there's no way to tell, the SNAP is flagged while it has that pattern. It is corrected as usual if it follows
+       one that other SNAPs have.
     3. assign_patterns and separate_strengths: fit every integration with each of its group's patterns and with none. A pattern is the ratios
        between the steps at different boundaries, so when all of them get stronger or weaker together it is still the same pattern.
     4. fit_SNAP_amplitudes: fit every SNAP with every group's patterns, including SNAPs not found in step 2.
@@ -227,7 +228,8 @@ class _Cuts:
 
 
 def nested_windows(n):
-    '''The whole range(n), then its halves, quarters, and so on down to single elements, as a list of index arrays.'''
+    '''The whole range(n), then its halves, quarters, and so on, as a list of index arrays. The smallest pieces have one or two elements
+    (all of them one if n is a power of two).'''
     windows, n_pieces = [], 1
     while n_pieces <= n:
         windows += np.array_split(np.arange(n), n_pieces)
@@ -250,18 +252,22 @@ def own_significance(steps, weights, cuts):
     return np.max(_excess(*_averages(steps, weights, windows)), axis=1) / cuts.excess(steps.shape[-1], len(windows))
 
 
-def seen_without_any_antenna(ant_steps, ant_weights, cuts):
+def seen_without_any_antenna(ant_steps, ant_weights, cuts, times=None):
     '''Whether the steps of a SNAP still stand out on their own with any one of its antennas left out. Decoherence affects all of a SNAP's
     antennas, but structure in the bandpass that looks like steps can belong to one.
 
     Arguments:
         ant_steps, ant_weights: (Nants, Ntimes, 1 + Nsets, Nboundaries) arrays for the antennas on one SNAP
         cuts: _Cuts
+        times: indices along the time axis. If given, the steps have to stand out in the average over those times, as the steps of a
+            pattern must. Default None looks in a set of nested windows over all times, as find_SNAPs_with_steps does.
     '''
     if len(ant_steps) < 2:
         return False
-    rest = [_mean(np.delete(ant_steps, a, axis=0), np.delete(ant_weights, a, axis=0), axis=0) for a in range(len(ant_steps))]
-    return bool(np.all(own_significance(*[np.array(arr) for arr in zip(*rest)], cuts) > 1))
+    rest = [np.array(arr) for arr in zip(*[_mean(np.delete(ant_steps, a, axis=0), np.delete(ant_weights, a, axis=0), axis=0) for a in range(len(ant_steps))])]
+    if times is None:
+        return bool(np.all(own_significance(*rest, cuts) > 1))
+    return bool(np.all(_excess(*_mean(*[arr[:, times] for arr in rest], axis=1)) >= cuts.excess(ant_steps.shape[-1])))
 
 
 def find_SNAPs_with_steps(steps, weights, cuts):
@@ -605,7 +611,7 @@ class NightDecoherence:
         amplitudes, amplitude_errs: (NSNAPs, Ntimes) each SNAP's amplitude, 0 where it has no decoherence, and its error, nan there.
             Amplitudes are -ln(1 - p) in the block that is lossiest on average over the night.
         flagged: (NSNAPs, Ntimes) bool, next to a change of pattern that changes a SNAP's loss by more than max_loss_err, or where it loses more than
-            max_loss in any block, or where it has a pattern that no other SNAP has and only one antenna to show it
+            max_loss in any block, or where it has a pattern that no other SNAP has and that isn't seen with any one of its antennas left out
         group_steps, group_weights: (Ngroups, Ntimes, Nboundaries) the combined steps of each group's SNAPs, for a SNAP of amplitude 1
         settings: dict of the keyword settings of the estimate
     '''
@@ -774,13 +780,13 @@ def find_decoherence(steps, weights, periods, cuts, SNAP_cuts, ants_on_SNAPs=Non
         cuts: _Cuts for establishing patterns, and for differences between patterns and between amplitudes
         SNAP_cuts: _Cuts for a SNAP to follow an established pattern
         ants_on_SNAPs: list, for each SNAP, of the (steps, weights) of its antennas averaged over periods, each (Nants, Nperiods, 1 + Nsets, Nboundaries).
-            If given, a pattern that only one SNAP has must still be seen with any one of that SNAP's antennas left out. If only one of them
-            has data, the pattern is kept for that SNAP alone but marked as unconfirmed.
+            If given, a pattern that only one SNAP has must still be seen with any one of that SNAP's antennas left out, over the periods
+            that mostly have it. One that isn't, or that only one antenna has data for, is kept for that SNAP alone and marked as unconfirmed.
 
     Returns:
         result: dictionary with keys 'significance', 'group', 'pattern_index', 'amplitudes', 'amplitude_errs' (see NightDecoherence),
             'patterns' and 'pattern_weights' (Npatterns, Nboundaries), the steps of each pattern and their weights, in units of inverse
-            variance, 'pattern_group' (Npatterns,), 'group_steps', 'group_weights' (Ngroups, Ntimes, Nboundaries), and 'unconfirmed' (NSNAPs,)
+            variance, 'pattern_group' (Npatterns,), 'group_steps', 'group_weights' (Ngroups, Ntimes, Nboundaries), and 'unconfirmed' (Npatterns,)
     '''
     nsnaps, ntimes = steps.shape[:2]
 
@@ -798,15 +804,8 @@ def find_decoherence(steps, weights, periods, cuts, SNAP_cuts, ants_on_SNAPs=Non
     found, significance = find_SNAPs_with_steps(period_steps, period_weights, cuts)
     group_series, group_strength, pattern_index, patterns, pattern_weights, pattern_group, group_steps, group_weights = [], [], [], [], [], [], [], []
     only_for = []  # the one SNAP that can follow each group's patterns, or None if any can
+    unconfirmed = []  # whether each pattern is one that couldn't be confirmed
     for inds, amps in group_SNAPs(period_steps, period_weights, found, cuts):
-        # a pattern that only one SNAP has must be seen with any one of that SNAP's antennas left out. With a single working antenna
-        # that can't be checked, so the pattern is kept for that SNAP alone and marked unconfirmed
-        confirmed = True
-        if len(inds) == 1 and ants_on_SNAPs is not None:
-            ant_steps, ant_weights = ants_on_SNAPs[inds[0]]
-            confirmed = seen_without_any_antenna(ant_steps / boundary_noise, ant_weights, cuts)
-            if not confirmed and np.sum(np.any(ant_weights[:, :, 0] > 0, axis=(1, 2))) > 1:
-                continue
         # the group's SNAPs combined into the steps of one SNAP of amplitude 1, averaged over the periods, and clustered into
         # candidate patterns: first neighboring periods, then any two clusters
         combined, wgts = _combine(steps[inds], weights[inds], amps)
@@ -824,7 +823,18 @@ def find_decoherence(steps, weights, periods, cuts, SNAP_cuts, ants_on_SNAPs=Non
                                                              periods, cuts, SNAP_cuts)
         if len(group_patterns) == 0:
             continue
-        only_for.append(None if confirmed else inds[0])
+        # a pattern that only one SNAP has must be seen with any one of that SNAP's antennas left out. First the SNAP's steps must be, in
+        # some window of the night. Two antennas can pass that at different times, so each pattern must be too, over the periods that
+        # mostly have it. One that isn't may be structure in one antenna's bandpass, and with a single working antenna there's no way
+        # to tell. Then no other SNAP may follow the group's patterns, and its SNAP is flagged while it has that one
+        confirmed = np.ones(len(group_patterns), dtype=bool)
+        if len(inds) == 1 and ants_on_SNAPs is not None:
+            ant_steps, ant_weights = ants_on_SNAPs[inds[0]][0] / boundary_noise, ants_on_SNAPs[inds[0]][1]
+            confirmed &= seen_without_any_antenna(ant_steps, ant_weights, cuts)
+            confirmed &= [seen_without_any_antenna(ant_steps, ant_weights, cuts, times=np.flatnonzero([np.mean(index[period] == k) > .5 for period in periods]))
+                          for k in range(len(group_patterns))]
+        only_for.append(None if np.all(confirmed) else inds[0])
+        unconfirmed += list(~confirmed)
         group_strength.append(strength)
         group_series.append(np.where(index[:, None] >= 0, strength[:, None] * group_patterns[index], 0))
         # each pattern from the integrations that have it, back in the units of the steps
@@ -840,18 +850,16 @@ def find_decoherence(steps, weights, periods, cuts, SNAP_cuts, ants_on_SNAPs=Non
     # step 4: fit every SNAP, found above or not, with the patterns of each group that it may follow
     group, amplitudes, errs = np.full(nsnaps, -1), np.zeros((nsnaps, ntimes)), np.full((nsnaps, ntimes), np.nan)
     group_periods = [_split_at_changes(periods, index) for index in pattern_index]  # amplitudes can change when the pattern does
-    unconfirmed = np.zeros(nsnaps, dtype=bool)
     for s in np.flatnonzero(np.isfinite(levels)):
         options = [g for g, only in enumerate(only_for) if only is None or only == s]
         best, amplitudes[s], errs[s] = fit_SNAP_amplitudes(steps[s], weights[s], [group_series[g] for g in options], [group_periods[g] for g in options], cuts, SNAP_cuts)
         if best is not None:
             group[s] = options[best]
-            unconfirmed[s] = only_for[group[s]] is not None
             amplitudes[s], errs[s] = amplitudes[s] * group_strength[group[s]], errs[s] * group_strength[group[s]]
     return dict(significance=significance, group=group, pattern_index=np.array(pattern_index, dtype=int).reshape(-1, ntimes), amplitudes=amplitudes,
                 amplitude_errs=errs, patterns=np.array(patterns).reshape(-1, steps.shape[-1]), pattern_weights=np.array(pattern_weights).reshape(-1, steps.shape[-1]),
                 pattern_group=np.array(pattern_group, dtype=int), group_steps=np.array(group_steps).reshape(-1, ntimes, steps.shape[-1]),
-                group_weights=np.array(group_weights).reshape(-1, ntimes, steps.shape[-1]), unconfirmed=unconfirmed)
+                group_weights=np.array(group_weights).reshape(-1, ntimes, steps.shape[-1]), unconfirmed=np.array(unconfirmed, dtype=bool))
 
 
 def estimate_night_decoherence(gains, flags, ant_to_SNAP_dict, freqs, times, nchans_per_block=96, band_split_freq=100e6,
@@ -991,10 +999,10 @@ def estimate_night_decoherence(gains, flags, ant_to_SNAP_dict, freqs, times, nch
 
     # flags: a SNAP with a pattern that couldn't be confirmed, while it has it; the integrations on either side of a change of
     # pattern that changes the SNAP's loss by more than max_loss_err; and integrations that lose more than max_loss in any block
-    unconfirmed = found['unconfirmed'][:, None] & (amplitudes > 0)
-    flagged, too_lossy = np.zeros((2,) + amplitudes.shape, dtype=bool)
+    flagged, too_lossy, unconfirmed = np.zeros((3,) + amplitudes.shape, dtype=bool)
     for s in np.flatnonzero(group >= 0):
         index = pattern_index[group[s]]
+        unconfirmed[s] = (index >= 0) & found['unconfirmed'][index] & (amplitudes[s] > 0)
         SNAP_losses = np.where(index[:, None] >= 0, amplitudes[s, :, None] * losses[index], 0)
         # amplitudes that change while the pattern doesn't are steps that approximate a drift, so the integrations on either side aren't special
         loss_changes = np.max(np.nan_to_num(np.abs(np.diff(SNAP_losses, axis=0))), axis=1)
@@ -1018,6 +1026,6 @@ def estimate_night_decoherence(gains, flags, ant_to_SNAP_dict, freqs, times, nch
             print(f'{np.sum(group >= 0)} SNAPs have decoherence in total. Of their {n_integrations} integrations, {n_changes} are flagged next to changes, '
                   f'and {n_lossy} for losing more than {max_loss:.0%} in a block ({np.sum(np.any(too_lossy, axis=1))} SNAPs).')
         if np.any(unconfirmed):
-            print(f'{np.sum(unconfirmed & (n_spectra > 0))} integrations are flagged because the SNAP has a pattern of its own and only one antenna to show it: '
-                  + ', '.join(SNAPs[s] for s in np.flatnonzero(found['unconfirmed'])) + '.')
+            print(f'{np.sum(unconfirmed & (n_spectra > 0))} integrations are flagged because the SNAP has a pattern of its own that is not seen with any one of its '
+                  'antennas left out: ' + ', '.join(SNAPs[s] for s in np.flatnonzero(np.any(unconfirmed, axis=1))) + '.')
     return result

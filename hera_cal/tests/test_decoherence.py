@@ -244,7 +244,7 @@ def test_one_pattern(capsys):
 def test_a_single_SNAP():
     gains, flags, ant_to_SNAP = simulate_gains({'heraNode5Snap0': .05 * PATTERN1})
     night = decoherence.estimate_night_decoherence(gains, flags, ant_to_SNAP, FREQS, TIMES, **KWARGS)
-    assert np.sum(night.group >= 0) == 1
+    assert np.sum(night.group >= 0) == 1 and not np.any(night.flagged)
     check(night, 'heraNode5Snap0', .05 * PATTERN1, .004)
 
 
@@ -265,19 +265,20 @@ def test_flagging_large_losses(capsys):
 
 
 def test_steps_from_one_antenna(capsys):
-    '''Steps that only one antenna of a SNAP has aren't decoherence. If it is the SNAP's only antenna there's no way to know, so it is flagged,
-    unless it follows a pattern that other SNAPs have.'''
+    '''Steps that only one antenna of a SNAP has may be structure in its bandpass, so they aren't corrected and the SNAP is flagged while it has
+    them. The same goes for a SNAP's only antenna, where there's no way to know, unless it follows a pattern that other SNAPs have.'''
     loss = .05 * np.repeat(PATTERN1, NCHANS)
     gains, flags, ant_to_SNAP = simulate_gains({}, n_unaffected=12)
     for pol in ['Jee', 'Jnn']:
         gains[0, pol] *= np.exp(-loss)
     night = decoherence.estimate_night_decoherence(gains, flags, ant_to_SNAP, FREQS, TIMES, **KWARGS)
-    assert night.significance[night.SNAPs.index(ant_to_SNAP[0])] > 1 and not night.has_decoherence
+    assert [SNAP for SNAP, group in zip(night.SNAPs, night.group) if group >= 0] == [ant_to_SNAP[0]]
+    assert np.all(night.flagged[night.SNAPs.index(ant_to_SNAP[0])]) and np.sum(night.flagged) == NTIMES
     for pol in ['Jee', 'Jnn']:  # the SNAP's other antenna can't say otherwise, and the loss stops
         flags[1, pol][:] = True
         gains[0, pol][100:] *= np.exp(loss)
     night = decoherence.estimate_night_decoherence(gains, flags, ant_to_SNAP, FREQS, TIMES, verbose=True, **KWARGS)
-    assert f'only one antenna to show it: {ant_to_SNAP[0]}.' in capsys.readouterr().out
+    assert f'antennas left out: {ant_to_SNAP[0]}.' in capsys.readouterr().out
     assert [SNAP for SNAP, group in zip(night.SNAPs, night.group) if group >= 0] == [ant_to_SNAP[0]]
     np.testing.assert_array_equal(night.flagged[night.SNAPs.index(ant_to_SNAP[0])], np.arange(NTIMES) <= 100)  # and the integration after the change
     for pol in ['Jee', 'Jnn']:
@@ -288,6 +289,29 @@ def test_steps_from_one_antenna(capsys):
     night = decoherence.estimate_night_decoherence(gains, flags, ant_to_SNAP, FREQS, TIMES, **KWARGS)
     assert [SNAP for SNAP, group in zip(night.SNAPs, night.group) if group >= 0] == [ant_to_SNAP[0], ant_to_SNAP[2]]
     assert not np.any(night.flagged)
+
+
+def test_patterns_from_one_antenna():
+    '''Each pattern that only one SNAP has must be seen with any one of its antennas left out, or the SNAP is flagged while it has it. That
+    goes for steps that two of its antennas have at different times, and for one antenna's steps at times when the others have none.'''
+    own_steps = [.05 * np.repeat(pattern, NCHANS) for pattern in (PATTERN1, PATTERN2)]
+    tinds = np.arange(NTIMES)
+    gains, flags, ant_to_SNAP = simulate_gains({}, n_unaffected=12, n_ants_per_SNAP=3)
+    for pol in ['Jee', 'Jnn']:
+        gains[0, pol][:60] *= np.exp(-own_steps[0])
+        gains[1, pol][90:] *= np.exp(-own_steps[1])
+    night = decoherence.estimate_night_decoherence(gains, flags, ant_to_SNAP, FREQS, TIMES, **KWARGS)
+    flagged = night.flagged[night.SNAPs.index(ant_to_SNAP[0])]
+    np.testing.assert_array_equal(flagged, (tinds <= 60) | (tinds >= 89))  # and the integrations next to each change
+    assert np.sum(night.group >= 0) == 1 and np.sum(night.flagged) == np.sum(flagged)
+    # every antenna of a SNAP loses 5% for a while, and one of them has steps of its own all night
+    event = (tinds >= 90) & (tinds < 130)
+    gains, flags, ant_to_SNAP = simulate_gains({'heraNode5Snap0': .05 * event[:, None] * PATTERN2}, n_unaffected=12, n_ants_per_SNAP=3)
+    for pol in ['Jee', 'Jnn']:
+        gains[0, pol] *= np.exp(-own_steps[0])
+    night = decoherence.estimate_night_decoherence(gains, flags, ant_to_SNAP, FREQS, TIMES, **KWARGS)
+    assert len(night.pattern_losses) == 2 and np.sum(night.group >= 0) == 1
+    np.testing.assert_array_equal(night.flagged[night.SNAPs.index('heraNode5Snap0')], ~event | (tinds == 90) | (tinds == 129))
 
 
 def test_many_patterns():
