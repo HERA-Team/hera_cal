@@ -21,10 +21,8 @@ from tempfile import TemporaryDirectory
 from pyuvdata.uvdata import FastUVH5Meta
 
 from .. import io
-from .. import skycal
 from ..io import HERACal, HERAData
 from ..datacontainer import DataContainer
-from .test_skycal import build_decoherence_sim, DECO_KWARGS
 from ..utils import polnum2str, polstr2num, jnum2str, jstr2num, reverse_bl, split_bl
 from ..data import DATA_PATH
 from hera_qm.data import DATA_PATH as QM_DATA_PATH
@@ -2000,30 +1998,21 @@ def test_read_m_mode_spectra_file(tmp_path):
         io.read_m_mode_spectra_file(str(test_file), antpair)
 
 
-# staircase for the SNAPDecoherence tests: strong detections on 2 of the
-# 8 test blocks (see build_decoherence_sim)
+# -ln(1 - p) for the SNAPDecoherence tests, with losses in 2 of the 8 test blocks
 PTIL_A = np.array([0., 0., 0.3, 0., 0., 0., 0.5, 0.])
 
 
-def make_SNAP_decoherence(ptil_by_SNAP=None, times=None, freqs_offset=0.0,
-                          seed=11):
-    '''Run the decoherence estimator on a build_decoherence_sim and wrap
-    the results in a SNAPDecoherence.'''
+def make_SNAP_decoherence(ptil_by_SNAP=None, times=None, freqs_offset=0.0):
+    '''A SNAPDecoherence with the given -ln(1 - p) in each block, for SNAPs with three antennas each (0-2, then 10-12, ...).'''
     if ptil_by_SNAP is None:
         ptil_by_SNAP = {'A': PTIL_A, 'B': np.zeros(8)}
-    sim = build_decoherence_sim(ptil_by_SNAP, seed=seed)
-    freqs = sim['freqs'] + freqs_offset
-    deco, meta = skycal.estimate_SNAP_decoherence(
-        sim['gains'], sim['logamp_wgts'], sim['ant_to_SNAP_dict'], freqs,
-        nchans_per_block=sim['nchans_per_block'], **DECO_KWARGS)
-    if times is None:
-        times = np.array([2459935.38])
-    est_kwargs = dict(nchans_per_block=sim['nchans_per_block'],
-                      **DECO_KWARGS)
-    return io.SNAPDecoherence.from_estimate(
-        deco, meta, sim['ant_to_SNAP_dict'], freqs, times,
-        nchans_per_block=sim['nchans_per_block'],
-        estimator_kwargs=est_kwargs, history='test history')
+    decoherence = {SNAP: 1 - np.exp(-ptil[None]) for SNAP, ptil in ptil_by_SNAP.items()}
+    block_freqs = (60e6 + np.arange(256) * 0.5e6 + freqs_offset).reshape(8, 32)
+    return io.SNAPDecoherence(decoherence, decoherence, {SNAP: np.where(ptil > 0, 0.01, np.nan)[None] for SNAP, ptil in ptil_by_SNAP.items()},
+                              {SNAP: np.array([3]) for SNAP in ptil_by_SNAP}, (np.array([2459935.38]) if times is None else times), block_freqs,
+                              {10 * s + i: SNAP for s, SNAP in enumerate(sorted(ptil_by_SNAP)) for i in range(3)}, np.ones(8, dtype=bool), [0, 2, 3, 7],
+                              [[block_freqs[0, 0], block_freqs[2, -1]], [block_freqs[3, 0], block_freqs[7, -1]]],
+                              estimator_kwargs=dict(significance=5.0), history='test history')
 
 
 class TestSNAPDecoherence:
@@ -2129,7 +2118,7 @@ class TestSNAPDecoherence:
         sd1 = make_SNAP_decoherence(times=np.array([2459935.38]))
         # second file: SNAP B absent entirely (e.g. all its antennas dead)
         sd2 = make_SNAP_decoherence(ptil_by_SNAP={'A': PTIL_A},
-                                    times=np.array([2459935.39]), seed=12)
+                                    times=np.array([2459935.39]))
         fn1 = str(tmp_path / 'f1.h5')
         fn2 = str(tmp_path / 'f2.h5')
         sd1.write(fn1)
@@ -2186,7 +2175,7 @@ class TestSNAPDecoherence:
             io.SNAPDecoherence.read([fn1, fn])
 
         retuned = make_SNAP_decoherence(times=np.array([2459935.39]))
-        retuned._estimator_kwargs['detection_sigma'] = 3.0
+        retuned._estimator_kwargs['significance'] = 4.0
         fn = str(tmp_path / 'retuned.h5')
         retuned.write(fn)
         with pytest.raises(ValueError, match='estimator_kwargs'):
@@ -2237,7 +2226,7 @@ class TestSNAPDecoherence:
         cf = {SNAP: np.repeat(1 - sd.decoherence[SNAP], 32, axis=1)
               for SNAP in sd.SNAPs}
         true_vis = np.full((1, 256), 2.0 + 1.0j)
-        # ants 0-2 are on SNAP A, 10-12 on SNAP B (build_decoherence_sim)
+        # ants 0-2 are on SNAP A, 10-12 on SNAP B (make_SNAP_decoherence)
         dc = DataContainer({
             (0, 10, 'ee'): true_vis * cf['A'] * cf['B'],   # inter-SNAP
             (0, 1, 'ee'): true_vis.copy(),                 # intra-SNAP
@@ -2259,27 +2248,3 @@ class TestSNAPDecoherence:
         dc.times = sd.times + 1e-3
         with pytest.raises(ValueError, match='times'):
             sd.correct_in_place(dc)
-
-    def test_from_estimate_edge_cases(self):
-        nfreqs, nchans_per_block = 256, 32
-        freqs = 100e6 + np.arange(nfreqs) * 0.5e6
-        nanarr = np.full((1, 8), np.nan)
-        meta = dict(log_suppression_refit={'A': nanarr},
-                    log_suppression_sigma={'A': nanarr},
-                    n_spectra_per_SNAP={'A': np.array([2])},
-                    covered_blocks=np.ones(8, dtype=bool),
-                    edge_blocks=[0, 7],
-                    band_slices=[None, slice(128, 256)])
-        sd = io.SNAPDecoherence.from_estimate(
-            {'A': np.zeros((1, 8))}, meta, {1: 'A', 2: 'A'}, freqs,
-            np.array([2459935.4]), nchans_per_block=nchans_per_block)
-        assert sd.block_freqs.shape == (8, 32)
-        np.testing.assert_array_equal(sd.freqs, freqs)
-        # fully-flagged band -> nan extents; trimmed band -> its channels
-        assert np.isnan(sd._band_edges[0]).all()
-        np.testing.assert_array_equal(sd._band_edges[1], [freqs[128], freqs[255]])
-        # the band must be a whole number of X-engine blocks
-        with pytest.raises(ValueError, match='whole number of X-engine blocks'):
-            io.SNAPDecoherence.from_estimate(
-                {'A': np.zeros((1, 8))}, meta, {1: 'A', 2: 'A'}, freqs[:250],
-                np.array([2459935.4]), nchans_per_block=nchans_per_block)

@@ -20,6 +20,7 @@ from ..datacontainer import DataContainer
 from ..data import DATA_PATH
 from .. import utils
 from .. import redcal
+from .. import noise
 from hera_qm import metrics_io
 
 
@@ -1116,6 +1117,49 @@ class TestCalibrateAndRedAvg:
         empirical_var = np.var(avg[key] - sim['true_vis'][key], axis=0)
         predicted_var = 1.5 * np.abs(avg[auto_key][0])**2 / (sim['dt'] * sim['df'] * n_eff[key][0])
         assert np.mean(empirical_var / predicted_var) == pytest.approx(1.0, abs=0.05)
+
+    def test_auto_smoothing_delay(self):
+        # autos with noise, a ripple that all antennas share, and a step that one antenna has
+        sim = build_red_avg_sim(nfreqs=256, seed=4)
+        with pytest.raises(ValueError, match='data.freqs'):
+            ac.calibrate_and_red_avg(sim['data'], sim['gains'], sim['reds'], dt=sim['dt'], df=sim['df'], auto_smoothing_delay=100e-9)
+        sim['data'].freqs = sim['freqs']
+        rng = np.random.default_rng(5)
+        ripple = 1 + .03 * np.sin(2 * np.pi * np.arange(256) / 8)
+        for i in range(6):
+            sim['data'][i, i, 'ee'] *= ripple * (1 + .003 * rng.standard_normal((sim['ntimes'], 256))) * (1 + .1 * (i == 2) * (np.arange(256) > 100))
+        wf = np.zeros((sim['ntimes'], 256), dtype=bool)
+        wf[:, 60:70] = True
+        kwargs = dict(ant_flags={ant: wf for ant in sim['gains']}, dt=sim['dt'], df=sim['df'], compute_chisq=False)
+        avg0, _, n0, _ = ac.calibrate_and_red_avg(sim['data'], sim['gains'], sim['reds'], **kwargs)
+        avg, flags, n_eff, _ = ac.calibrate_and_red_avg(sim['data'], sim['gains'], sim['reds'], auto_smoothing_delay=100e-9, **kwargs)
+        auto_key = next(bl for bl in avg if bl[0] == bl[1])
+        np.testing.assert_array_equal(avg[auto_key], avg0[auto_key])  # the averaged autos are returned as they are
+        smooth_avg = noise.smooth_autos({auto_key: avg[auto_key]}, {auto_key: wf}, sim['freqs'])[auto_key]
+
+        def roughness(x):  # rms second difference relative to the mean, over unflagged channels away from the flags
+            return np.sqrt(np.mean(np.diff(x[0, 75:], n=2)**2)) / np.mean(x[0, 75:])
+        for key in sim['true_vis']:
+            np.testing.assert_allclose(avg[key][~wf], sim['true_vis'][key][~wf], atol=1e-10)  # redundant data don't depend on the weights
+            np.testing.assert_array_equal(flags[key], wf)
+            assert roughness(n_eff[key]) < roughness(n0[key]) / 20
+            # the standard predictor with a smooth model of the averaged autos is the inverse of the summed weights
+            red = next(r for r in sim['reds'] if key in r)
+            members = [bl for bl in red if bl in sim['data']]
+            model = noise.smooth_autos({(i, i, 'ee'): np.abs(sim['data'][i, i, 'ee']) / np.abs(sim['gains'][i, 'Jee'])**2 for i in range(6)},
+                                       {(i, i, 'ee'): wf for i in range(6)}, sim['freqs'])
+            wgt_sum = np.sum([sim['dt'] * sim['df'] / (model[bl[0], bl[0], 'ee'] * model[bl[1], bl[1], 'ee']) for bl in members], axis=0)
+            predicted = smooth_avg[~wf]**2 / (sim['dt'] * sim['df'] * n_eff[key][~wf])
+            np.testing.assert_allclose(predicted, 1 / wgt_sum[~wf], rtol=1e-10)
+
+        # an antenna with too few unflagged channels in an integration for a smooth model is left out of that integration
+        sparse = wf | ((np.arange(256) % 16 > 0) & (np.arange(sim['ntimes']) == 0)[:, None])
+        kwargs['ant_flags'] = {ant: (sparse if ant[0] == 0 else wf) for ant in sim['gains']}
+        avg, flags, n_eff, _ = ac.calibrate_and_red_avg(sim['data'], sim['gains'], sim['reds'], auto_smoothing_delay=100e-9, **kwargs)
+        for key in avg:
+            assert np.all(np.isfinite(avg[key])) and np.all(np.isfinite(n_eff[key]))
+        np.testing.assert_array_equal(flags[auto_key], wf)  # the other antennas still cover every cell
+        assert np.all(n_eff[auto_key][0][~wf[0]] < n_eff[auto_key][1][~wf[1]])
 
     def test_cross_pols(self):
         sim = build_red_avg_sim(pols=['ee', 'nn', 'en'])
