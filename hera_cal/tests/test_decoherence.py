@@ -413,6 +413,26 @@ def test_pooled_level_jumps():
     np.testing.assert_array_equal(decoherence._pattern_levels(levels[:, :80], amplitudes, index[:80], 2, 8, 5.0), 0)
 
 
+def test_integration_wrongly_without_decoherence(monkeypatch):
+    '''An integration found to have no decoherence, in gains that still have its steps, can't make the least lossy block gain signal.'''
+    truth = np.where(np.arange(NTIMES)[:, None] < 70, PATTERN1, PATTERN2)
+    amplitudes = {'heraNode5Snap0': .1, 'heraNode5Snap1': .08, 'SNPC000100[N06]': .06}
+    gains, flags, ant_to_SNAP = simulate_gains({SNAP: amp * truth for SNAP, amp in amplitudes.items()})
+    find_decoherence = decoherence.find_decoherence
+
+    def without_one_integration(*args, **kwargs):
+        found = find_decoherence(*args, **kwargs)
+        found['pattern_index'][0, 30] = -1
+        found['amplitudes'][:, 30] = 0
+        return found
+
+    monkeypatch.setattr(decoherence, 'find_decoherence', without_one_integration)
+    night = decoherence.estimate_night_decoherence(gains, flags, ant_to_SNAP, FREQS, TIMES, max_loss=.2, **KWARGS)
+    assert night.pattern_index[0, 30] == -1
+    for SNAP, amp in amplitudes.items():
+        check(night, SNAP, amp * truth, atol=.004)
+
+
 def test_hidden_boundary():
     '''Blocks that flags cut off from the rest of their band are flagged for SNAPs with decoherence alone.'''
     gains, flags, ant_to_SNAP = simulate_gains({'heraNode5Snap0': .1 * PATTERN1, 'heraNode5Snap1': .06 * PATTERN1})

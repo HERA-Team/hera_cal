@@ -977,15 +977,20 @@ def estimate_night_decoherence(gains, flags, ant_to_SNAP_dict, freqs, times, nch
             typical = np.where(group == g, np.max(amplitudes, axis=1), 0)
             losses += _pattern_levels(levels, typical, index, npatterns, n_per_period, new_pattern_significance)[:, block_bands]
 
-    # zero points and units, group by group. If a group has decoherence all night, the least lossy block of each band, over all of
-    # its patterns, is taken to lose nothing. Then amplitudes are put in units of loss: a SNAP's amplitude is its loss, -ln(1 - p),
-    # in the block that is lossiest on average over the night
+    # zero points and units, group by group. If a group has decoherence all night, nothing measures its level, and the least lossy
+    # block of each band, over all of its patterns, is taken to lose nothing. A group that has none at some time keeps the levels
+    # measured against that time, unless they put a block's loss below zero. Decoherence can't add signal, so those levels are wrong
+    # (as when an integration is found to have none while its gains still have the steps), and the same convention replaces them.
+    # Then amplitudes are put in units of loss: a SNAP's amplitude is its loss, -ln(1 - p), in the block that is lossiest on average
+    # over the night
     for g, index in enumerate(pattern_index):
         mine = np.flatnonzero(pattern_group == g)
         for band in (0, 1):
             in_band = np.ix_(mine, np.flatnonzero(block_bands == band))
-            if np.any(np.isfinite(losses[in_band])) and np.all(index >= 0):  # without decoherence at some other time, there's no zero point
-                losses[in_band] -= np.nanmin(losses[in_band])
+            if np.any(np.isfinite(losses[in_band])):
+                least = np.nanmin(losses[in_band])
+                if np.all(index >= 0) or least < 0:
+                    losses[in_band] -= least
         n_in_pattern = np.array([np.sum(index == k) for k in mine])[:, None]
         with np.errstate(divide='ignore', invalid='ignore'):
             unit = np.nanmax(np.nansum(n_in_pattern * losses[mine], axis=0) / np.sum(n_in_pattern * np.isfinite(losses[mine]), axis=0))
