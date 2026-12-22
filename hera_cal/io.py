@@ -2963,7 +2963,7 @@ def uvdata_from_fastuvh5(
 
 class SNAPDecoherence:
     """Container with HDF5 IO for per-SNAP, per-X-engine-block decoherence
-    (see skycal.estimate_SNAP_decoherence) and the antenna -> SNAP mapping
+    (see hera_cal.decoherence) and the antenna -> SNAP mapping
     it was measured with.
 
     This is deliberately NOT a calibration solution: the correction it
@@ -2996,7 +2996,7 @@ class SNAPDecoherence:
             fit)
         filepaths: list of the paths each constituent part was read from,
             with None entries for parts built in memory — e.g. [None] for
-            a fresh from_estimate result, ['/path/1', '/path/2'] after a
+            a fresh estimate, ['/path/1', '/path/2'] after a
             two-file read, [None, '/path/1'] after adding those two
         freqs: property, flat channel frequencies
 
@@ -3015,7 +3015,7 @@ class SNAPDecoherence:
                  times, block_freqs, ant_to_SNAP_dict, covered_blocks, edge_blocks, band_edges,
                  estimator_kwargs=None, history=''):
         """Build from canonical in-memory pieces. Most users want
-        SNAPDecoherence.from_estimate (from estimator outputs) or
+        decoherence.NightDecoherence.to_SNAPDecoherence (from an estimate) or
         SNAPDecoherence.read (from disk) instead.
 
         Arguments:
@@ -3034,7 +3034,7 @@ class SNAPDecoherence:
                 boundaries
             band_edges: (Nbands, 2) Hz extents (first and last channel
                 center) of each trimmed fit band, np.nan if fully flagged
-            estimator_kwargs: dict of estimate_SNAP_decoherence settings,
+            estimator_kwargs: dict of the estimator's settings,
                 stored verbatim for provenance
             history: string prepended to the file's history on write
 
@@ -3078,44 +3078,6 @@ class SNAPDecoherence:
         self._band_edges = np.asarray(band_edges, dtype=float)
         if self._band_edges.ndim != 2 or self._band_edges.shape[1] != 2:
             raise ValueError(f'band_edges has shape {self._band_edges.shape}, expected (Nbands, 2).')
-
-    @classmethod
-    def from_estimate(cls, decoherence, meta, ant_to_SNAP_dict, freqs, times,
-                      nchans_per_block=96, estimator_kwargs=None, history=''):
-        """Build from skycal.estimate_SNAP_decoherence outputs.
-
-        Arguments:
-            decoherence, meta: the estimator's two return values
-            ant_to_SNAP_dict, freqs: the same objects passed to the
-                estimator
-            times: (Ntimes,) julian dates of the fitted integrations
-            nchans_per_block: channels per X-engine block, matching the
-                estimator's setting (a mismatch shows up as a shape
-                ValueError)
-            estimator_kwargs: dict of the estimator's keyword settings,
-                stored verbatim for provenance
-            history: string prepended to the file's history on write
-
-        Returns:
-            SNAPDecoherence
-
-        Raises:
-            ValueError: if len(freqs) is not a whole number of X-engine
-                blocks, or on any __init__ validation failure
-        """
-        freqs = np.asarray(freqs, dtype=float)
-        if len(freqs) % nchans_per_block != 0:
-            raise ValueError(f'len(freqs) = {len(freqs)} is not a multiple of nchans_per_block = '
-                             f'{nchans_per_block} — the band must be a whole number of X-engine blocks.')
-        with np.errstate(invalid='ignore'):
-            refit = {SNAP: 1 - np.exp(-np.asarray(ls, dtype=float))
-                     for SNAP, ls in meta['log_suppression_refit'].items()}
-        band_edges = [[np.nan, np.nan] if sl is None else [freqs[sl][0], freqs[sl][-1]]
-                      for sl in meta['band_slices']]
-        return cls(decoherence, refit, meta['log_suppression_sigma'], meta['n_spectra_per_SNAP'],
-                   times, freqs.reshape(-1, nchans_per_block), ant_to_SNAP_dict,
-                   meta['covered_blocks'], meta['edge_blocks'], band_edges,
-                   estimator_kwargs=estimator_kwargs, history=history)
 
     @property
     def freqs(self):
