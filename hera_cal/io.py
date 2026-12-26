@@ -208,6 +208,16 @@ class HERACal(UVCal):
             self.select(times=times)
         return self.build_calcontainers()
 
+    def select(self, *, inplace=True, **kwargs):
+        '''Select calibration data and refresh metadata on the selected object.
+
+        All selection arguments are passed to pyuvdata.UVCal.select.
+        '''
+        result = super().select(inplace=inplace, **kwargs)
+        selected = self if inplace else result
+        selected._extract_metadata()
+        return result
+
     def update(self, gains=None, flags=None, quals=None, total_qual=None, tSlice=None, fSlice=None):
         '''Update internal calibrations arrays (data_array, flag_array, and nsample_array)
         using DataContainers (if not left as None) in preparation for writing to disk.
@@ -222,6 +232,9 @@ class HERACal(UVCal):
             fSlice: optional slice of indices of the freqs to update. Must have the same size
                 as the 1st dimension of the input gains/flags/quals/total_quals
         '''
+        # UVCal may have reordered or concatenated axes since the last read.
+        self._extract_metadata()
+
         # provide sensible defaults for tSlice and fSlice
         if tSlice is None:
             tSlice = slice(0, self.Ntimes)
@@ -2693,7 +2706,6 @@ def update_uvcal(cal, gains=None, flags=None, quals=None, add_to_history='', **k
     '''
     original_class = cal.__class__
     cal.__class__ = HERACal
-    cal._extract_metadata()
     cal.update(gains=gains, flags=flags, quals=quals)
 
     # Check gain_array for values close to zero, if so, set to 1

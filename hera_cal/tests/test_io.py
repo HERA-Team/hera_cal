@@ -112,6 +112,45 @@ class Test_HERACal:
         for k in g2:
             np.testing.assert_array_equal(g[k], g2[k])
 
+    @pytest.mark.parametrize("inplace", [True, False])
+    def test_select_then_update(self, inplace):
+        hc = HERACal(self.fname_2pol)
+        hc.read()
+        ant, pol = hc.ants[-1]
+        original_ants = hc.ants.copy()
+        result = hc.select(antenna_nums=[ant], jones=[hc.jones_array[-1]],
+                           freq_chans=[1, 2], times=hc.times[:2], inplace=inplace)
+        if inplace:
+            assert result is None
+            result = hc
+        else:
+            assert hc.ants == original_ants
+
+        assert result.ants == [(ant, pol)]
+        assert result.pols == [pol]
+        np.testing.assert_array_equal(result.times, result.time_array)
+        np.testing.assert_array_equal(result.freqs, result.freq_array)
+        marker = np.array([[1j, 2j], [3j, 4j]])
+        result.update(gains={(ant, pol): marker})
+        np.testing.assert_array_equal(result.gain_array[0, :, :, 0], marker.T)
+
+    def test_update_after_reorder(self):
+        hc = HERACal(self.fname)
+        gains, flags, quals, total = hc.read()
+        key = hc.ants[0]
+        pol = key[1]
+        hc.reorder_antennas(order=np.arange(hc.Nants_data)[::-1])
+        hc.reorder_jones(order=np.array([1, 0]))
+
+        marker = np.full_like(gains[key], 4 - 11j)
+        hc.update(gains={key: marker}, flags={key: ~flags[key]},
+                  quals={key: quals[key] + 1}, total_qual={pol: total[pol] + 2})
+        np.testing.assert_array_equal(hc.gain_array[-1, :, :, -1], marker.T)
+        np.testing.assert_array_equal(hc.flag_array[-1, :, :, -1], ~flags[key].T)
+        np.testing.assert_array_equal(hc.quality_array[-1, :, :, -1], quals[key].T + 1)
+        np.testing.assert_array_equal(hc.total_quality_array[:, :, -1], total[pol].T + 2)
+        assert hc.ants[-1] == key
+
     def test_update(self):
         hc = io.HERACal(self.fname)
         g, f, q, tq = hc.read()
