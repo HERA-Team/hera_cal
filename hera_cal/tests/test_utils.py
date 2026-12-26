@@ -841,6 +841,24 @@ def test_gain_relative_difference():
     assert avg_relative_diff['Jxx'][0, 0] == 5. / 8.
 
 
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_gain_relative_difference_zero_denominator(dtype):
+    ant = (0, 'Jxx')
+    old = {ant: np.array([[0, 2j, 1]], dtype=dtype)}
+    new = {ant: np.array([[1, 3j, 0]], dtype=dtype)}
+    flags = {ant: np.array([[True, False, True]])}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        relative, avg = utils.gain_relative_difference(old, new, flags)
+        inverse, _ = utils.gain_relative_difference(old, new, flags, denom=new)
+
+    np.testing.assert_array_equal(relative[ant], [[0, 0.5, 1]])
+    np.testing.assert_array_equal(avg['Jxx'], [[0, 0.5, 0]])
+    np.testing.assert_allclose(inverse[ant], [[1, 1 / 3, 0]])
+    assert relative[ant].dtype == old[ant].real.dtype
+
+
 def test_echo(capsys):
     utils.echo('hi', verbose=True)
     output = capsys.readouterr().out
