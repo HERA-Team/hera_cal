@@ -1258,7 +1258,7 @@ def gp_interp1d(x, y, x_eval=None, flags=None, length_scale=1.0, nl=1e-10,
 
 
 def gain_relative_difference(old_gains, new_gains, flags, denom=None):
-    """Compuate relative gain differences between two sets of calibration solutions
+    """Compute relative gain differences between two sets of calibration solutions
     (e.g. abscal and smooth_cal), as well as antenna-averaged relative gain differences.
 
     Arguments:
@@ -1272,7 +1272,8 @@ def gain_relative_difference(old_gains, new_gains, flags, denom=None):
 
     Returns:
         relative_diff: dictionary mapping keys like (0, 'Jnn') to waterfalls of relative
-            differences between old and new gains
+            differences between old and new gains, with zeros where the denominator
+            is close to zero.
         avg_relative_diff: dictionary mapping antpols (e.g. 'Jnn') to waterfalls. Flagged
             gains are excluded from the average; completely flagged times and channels are
             replaced by 0s to match the convention of chi^2 above
@@ -1282,9 +1283,12 @@ def gain_relative_difference(old_gains, new_gains, flags, denom=None):
         denom = old_gains
     relative_diff = {}
     for ant in new_gains:
-        assert ~np.any(denom[ant] == 0) or np.all(np.where(np.isclose(np.abs(denom[ant]), 0.0), flags[ant], True))
-        relative_diff[ant] = np.true_divide(np.abs(old_gains[ant] - new_gains[ant]), np.abs(denom[ant]),
-                                            where=~np.isclose(np.abs(denom[ant]), 0))
+        scale = np.abs(denom[ant])
+        zero = np.isclose(scale, 0)
+        assert not np.any(scale == 0) or np.all(np.where(zero, flags[ant], True))
+        diff = np.abs(old_gains[ant] - new_gains[ant])
+        out = np.zeros(np.broadcast(diff, scale).shape, dtype=np.result_type(diff, scale, 1.0))
+        relative_diff[ant] = np.true_divide(diff, scale, out=out, where=~zero)
 
     # compute average relative diff over all antennas for each polarizations separately
     avg_relative_diff = {}
