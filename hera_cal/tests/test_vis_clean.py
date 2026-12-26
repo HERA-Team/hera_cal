@@ -543,21 +543,20 @@ class Test_VisClean:
         atol = 1e-6 * np.mean(np.abs(V.data[(24, 25, 'ee')][~V.flags[(24, 25, 'ee')]]) ** 2.) ** .5
         assert np.all(np.isclose(V.clean_data[(24, 25, 'ee')][~V.flags[(24, 25, 'ee')] & ~V.clean_flags[(24, 25, 'ee')]],
                                  V.data[(24, 25, 'ee')][~V.flags[(24, 25, 'ee')] & ~V.clean_flags[(24, 25, 'ee')]], atol=atol, rtol=0.))
-        # run with flag_model_rms_outliers
+        # A constant signal is in both DPSS passbands. With white noise
+        # the fitted RMS can fall below 10% of the data RMS by chance.
+        key = (24, 25, 'ee')
+        V.flags[key][:] = False
+        V.data[key][:] = 1 + 1j
         for ax in ['freq', 'time', 'both']:
-            for k in V.flags:
-                V.flags[k][:] = False
-                V.data[k][:] = np.random.randn(*V.data[k].shape) + 1j * np.random.randn(*V.data[k].shape)
             # run with rms threshold < 1 which should lead to everything being flagged.
-            V.vis_clean(keys=[(24, 25, 'ee'), (24, 25, 'ee')], ax=ax, overwrite=True,
+            V.vis_clean(keys=[key, key], ax=ax, overwrite=True,
                         max_frate=1.0, mode='dpss_leastsq', flag_model_rms_outliers=True, model_rms_threshold=0.1)
-            for k in [(24, 25, 'ee'), (24, 25, 'ee')]:
-                assert np.all(V.clean_flags[k])
+            assert np.all(V.clean_flags[key])
             # now use a threshold which should not lead to any flags.
-            V.vis_clean(keys=[(24, 25, 'ee'), (24, 25, 'ee')], ax=ax, overwrite=True,
+            V.vis_clean(keys=[key, key], ax=ax, overwrite=True,
                         max_frate=1.0, mode='dpss_leastsq', flag_model_rms_outliers=True, model_rms_threshold=1e6)
-            for k in [(24, 25, 'ee'), (24, 25, 'ee')]:
-                assert not np.any(V.clean_flags[k])
+            assert not np.any(V.clean_flags[key])
 
     def test_vis_clean_flag_options(self, tmpdir):
         # tests for time and frequency partial flagging.
